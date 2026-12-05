@@ -4,6 +4,34 @@ const concat = require('../transforms/binaryStream').concat
 const { processNbtMessage } = require('prismarine-chat')
 const messageExpireTime = 420000 // 7 minutes (ms)
 
+function vanillaMessageArgument (command) {
+  const match = /^(tell|w|msg|me|say|teammsg|tm) (.+)$/s.exec(command)
+  if (!match) return
+  const [, word, args] = match
+  if (word === 'me') return { name: 'action', text: args }
+  if (word === 'say' || word === 'teammsg' || word === 'tm') return { name: 'message', text: args }
+
+  // Find the separator after the recipient, including a quoted name or a selector with spaces.
+  let quote
+  let brackets = 0
+  for (let i = 0; i < args.length; i++) {
+    const ch = args[i]
+    if (quote) {
+      if (ch === '\\') i++
+      else if (ch === quote) quote = undefined
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === '[') {
+      brackets++
+    } else if (ch === ']') {
+      brackets--
+    } else if (ch === ' ' && brackets === 0) {
+      if (i > 0 && i + 1 < args.length) return { name: 'message', text: args.slice(i + 1) }
+      return
+    }
+  }
+}
+
 function isFormatted (message) {
   // This should match the ChatComponent.isDecorated function from Vanilla
   try {
@@ -345,7 +373,7 @@ module.exports = function (client, options) {
     client.end('impossibleCommandTree')
   }
 
-  const sliceIndexForMessage = {}
+  let messagePaths
   client.on('declare_commands', (packet) => {
     const nodes = packet?.nodes
     if (!Array.isArray(nodes) || !Array.isArray(nodes[packet.rootIndex]?.children) ||
@@ -354,39 +382,59 @@ module.exports = function (client, options) {
       return
     }
 
-    function visit (node, commandName, depth = 0) {
-      if (!node || !node.extraNodeData) return
+    messagePaths = Object.create(null)
+    const path = new Set()
+    function visit (index, paths, depth, literals, redirected = false) {
+      const node = nodes[index]
+      if (index === packet.rootIndex || !node?.extraNodeData || path.has(index)) return
+      path.add(index)
 
       const { name, parser } = node.extraNodeData
-      if (parser === 'minecraft:message') {
-        sliceIndexForMessage[commandName] = [name, depth]
+      if (!redirected && parser === 'minecraft:message') {
+        paths.push({ name, depth, literals })
+      } else if (!redirected && depth > 0 && parser === undefined) {
+        literals = [...literals, { depth, name }]
       }
 
-      for (const childIndex of node.children || []) {
-        visit(nodes[childIndex], commandName, depth + 1)
+      // A redirect changes who reads the next word without consuming a word itself.
+      if (node.redirectNode !== undefined) {
+        visit(node.redirectNode, paths, depth, literals, true)
+      } else {
+        for (const childIndex of node.children) {
+          visit(childIndex, paths, depth + 1, literals)
+        }
       }
+      path.delete(index)
     }
 
     for (const commandNode of nodes[packet.rootIndex].children) {
       const node = nodes[commandNode]
       const commandName = node?.extraNodeData?.name
       if (!commandName) continue
-      visit(node, commandName, 0)
+      const paths = messagePaths[commandName] ??= []
+      visit(commandNode, paths, 0, [])
+      paths.sort((a, b) => b.literals.length - a.literals.length)
     }
   })
 
-  function signaturesForCommand (string, ts, salt, preview, acknowledgements) {
-    const signatures = []
+  function messageArgument (string) {
+    // A declaration (even an empty one) replaces the pre-declaration vanilla grammar.
+    if (!messagePaths) return client._session ? vanillaMessageArgument(string) : undefined
     const slices = string.split(' ')
-    if (sliceIndexForMessage[slices[0]]) {
-      const [fieldName, sliceIndex] = sliceIndexForMessage[slices[0]]
-      const sliced = slices.slice(sliceIndex)
-      if (sliced.length > 0) {
-        const signable = sliced.join(' ')
-        signatures.push({ argumentName: fieldName, signature: client.signMessage(signable, ts, salt, preview, acknowledgements) })
-      }
+    const paths = messagePaths[slices[0]] ?? []
+    // Keep the existing slice for a command with just one message path.
+    for (const { name, depth, literals } of paths) {
+      if (depth >= slices.length) continue
+      if (paths.length > 1 && !literals.every(literal => slices[literal.depth] === literal.name)) continue
+      const text = slices.slice(depth).join(' ')
+      if (paths.length === 1 || (text && slices.slice(1, depth).every(Boolean))) return { name, text }
     }
-    return signatures
+  }
+
+  function signaturesForCommand (string, ts, salt, preview, acknowledgements) {
+    const arg = messageArgument(string)
+    if (!arg) return []
+    return [{ argumentName: arg.name, signature: client.signMessage(arg.text, ts, salt, preview, acknowledgements) }]
   }
 
   // Chat Sending
