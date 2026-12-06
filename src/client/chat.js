@@ -2,35 +2,10 @@ const crypto = require('crypto')
 const { computeChatChecksum } = require('../datatypes/checksums')
 const concat = require('../transforms/binaryStream').concat
 const { processNbtMessage } = require('prismarine-chat')
+const { snapshotList, parseCommandLine } = require('./parseCommandLine')
+const whisperCommands = new Set(['tell', 'w', 'msg', 'tm', 'teammsg', 'me'])
+const firstWord = line => line.split(' ', 1)[0]
 const messageExpireTime = 420000 // 7 minutes (ms)
-
-function vanillaMessageArgument (command) {
-  const match = /^(tell|w|msg|me|say|teammsg|tm) (.+)$/s.exec(command)
-  if (!match) return
-  const [, word, args] = match
-  if (word === 'me') return { name: 'action', text: args }
-  if (word === 'say' || word === 'teammsg' || word === 'tm') return { name: 'message', text: args }
-
-  // Find the separator after the recipient, including a quoted name or a selector with spaces.
-  let quote
-  let brackets = 0
-  for (let i = 0; i < args.length; i++) {
-    const ch = args[i]
-    if (quote) {
-      if (ch === '\\') i++
-      else if (ch === quote) quote = undefined
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-    } else if (ch === '[') {
-      brackets++
-    } else if (ch === ']') {
-      brackets--
-    } else if (ch === ' ' && brackets === 0) {
-      if (i > 0 && i + 1 < args.length) return { name: 'message', text: args.slice(i + 1) }
-      return
-    }
-  }
-}
 
 function isFormatted (message) {
   // This should match the ChatComponent.isDecorated function from Vanilla
@@ -373,8 +348,29 @@ module.exports = function (client, options) {
     client.end('impossibleCommandTree')
   }
 
-  let messagePaths
+  const usesSessions = mcData.supportFeature('useChatSessions')
+  let currentList
+  let inPlay = client.state === undefined || client.state === 'play'
+  let ended = false
+
+  client.on('state', state => {
+    inPlay = state === 'play'
+    if (!inPlay) {
+      currentList = undefined
+    }
+  })
+  client.once('end', () => {
+    ended = true
+    currentList = undefined
+  })
+  client.on('declare_commands_held', () => { currentList = undefined })
+  client.on('declare_commands_dropped', () => {
+    currentList = undefined
+  })
+
+  const sliceIndexForMessage = {}
   client.on('declare_commands', (packet) => {
+    currentList = undefined
     const nodes = packet?.nodes
     if (!Array.isArray(nodes) || !Array.isArray(nodes[packet.rootIndex]?.children) ||
       !validateCommandTree(nodes)) {
@@ -382,59 +378,53 @@ module.exports = function (client, options) {
       return
     }
 
-    messagePaths = Object.create(null)
-    const path = new Set()
-    function visit (index, paths, depth, literals, redirected = false) {
-      const node = nodes[index]
-      if (index === packet.rootIndex || !node?.extraNodeData || path.has(index)) return
-      path.add(index)
+    function visit (node, commandName, depth = 0) {
+      if (!node || !node.extraNodeData) return
 
       const { name, parser } = node.extraNodeData
-      if (!redirected && parser === 'minecraft:message') {
-        paths.push({ name, depth, literals })
-      } else if (!redirected && depth > 0 && parser === undefined) {
-        literals = [...literals, { depth, name }]
+      if (parser === 'minecraft:message') {
+        sliceIndexForMessage[commandName] = [name, depth]
       }
 
-      // A redirect changes who reads the next word without consuming a word itself.
-      if (node.redirectNode !== undefined) {
-        visit(node.redirectNode, paths, depth, literals, true)
-      } else {
-        for (const childIndex of node.children) {
-          visit(childIndex, paths, depth + 1, literals)
-        }
+      for (const childIndex of node.children || []) {
+        visit(nodes[childIndex], commandName, depth + 1)
       }
-      path.delete(index)
     }
 
     for (const commandNode of nodes[packet.rootIndex].children) {
       const node = nodes[commandNode]
       const commandName = node?.extraNodeData?.name
       if (!commandName) continue
-      const paths = messagePaths[commandName] ??= []
-      visit(commandNode, paths, 0, [])
-      paths.sort((a, b) => b.literals.length - a.literals.length)
+      visit(node, commandName, 0)
     }
+    if (!usesSessions || ended || !inPlay) return
+    currentList = snapshotList(packet)
   })
 
-  function messageArgument (string) {
-    // A declaration (even an empty one) replaces the pre-declaration vanilla grammar.
-    if (!messagePaths) return client._session ? vanillaMessageArgument(string) : undefined
+  function mainSignable (string) {
+    const signatures = []
     const slices = string.split(' ')
-    const paths = messagePaths[slices[0]] ?? []
-    // Keep the existing slice for a command with just one message path.
-    for (const { name, depth, literals } of paths) {
-      if (depth >= slices.length) continue
-      if (paths.length > 1 && !literals.every(literal => slices[literal.depth] === literal.name)) continue
-      const text = slices.slice(depth).join(' ')
-      if (paths.length === 1 || (text && slices.slice(1, depth).every(Boolean))) return { name, text }
+    if (sliceIndexForMessage[slices[0]]) {
+      const [fieldName, sliceIndex] = sliceIndexForMessage[slices[0]]
+      const sliced = slices.slice(sliceIndex)
+      if (sliced.length > 0) {
+        const signable = sliced.join(' ')
+        signatures.push({ name: fieldName, text: signable })
+      }
     }
+    return signatures
   }
 
-  function signaturesForCommand (string, ts, salt, preview, acknowledgements) {
-    const arg = messageArgument(string)
-    if (!arg) return []
-    return [{ argumentName: arg.name, signature: client.signMessage(arg.text, ts, salt, preview, acknowledgements) }]
+  function signaturesForCommand (line, ts, salt, preview, acknowledgements) {
+    let args = mainSignable(line)
+    if (!args.length && usesSessions && currentList &&
+        (whisperCommands.has(firstWord(line)) || options?.testOnlyParseAllCommands === true)) {
+      const parsed = parseCommandLine(currentList, line)
+      if (parsed.exact) args = parsed.args
+    }
+    return args.map(({ name, text }) => ({
+      argumentName: name, signature: client.signMessage(text, ts, salt, preview, acknowledgements)
+    }))
   }
 
   // Chat Sending
