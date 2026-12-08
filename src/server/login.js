@@ -38,6 +38,17 @@ module.exports = function (client, server, options) {
     clearTimeout(loginKickTimer)
   })
   client.once('login_start', onLogin)
+  for (const name of ['key', 'options_applied', 'login_acknowledged']) {
+    client.on(name, () => {
+      if (client.state !== states.LOGIN || client.protocolVersion !== 778) return
+      if (name === 'login_acknowledged') {
+        if (stagedThreshold === undefined) client.end('Unexpected login acknowledgement')
+      } else if (client.awaitingEncryption?.packet !== name) {
+        if (client.awaitingEncryption) client.awaitingEncryption.fail('Unexpected session exchange packet')
+        else client.end('Unexpected session exchange packet')
+      }
+    })
+  }
 
   function kickForNotLoggingIn () {
     client.end('LoginTimeout')
@@ -87,7 +98,8 @@ module.exports = function (client, server, options) {
     }
 
     if (needToVerify && client.supportFeature('acknowledgedLoginOptions')) {
-      return require('../transforms/sessionExchange').startOffer(client, server, options, packet.playerUUID, profile => {
+      if (client.protocolVersion !== 778) return client.end('Unsupported session exchange')
+      return require('../transforms/sessionExchange').startOffer(client, options, profile => {
         client.uuid = profile.id.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5')
         client.username = profile.name
         client.profile = profile
@@ -198,7 +210,7 @@ module.exports = function (client, server, options) {
     client.write('success', {
       uuid: client.uuid,
       username: client.username,
-      properties: [],
+      properties: usesOptions ? client.profile?.properties ?? [] : [],
       ...(usesOptions && { options: stagedThreshold >= 0 ? 2 : 0 }),
       sessionId: crypto.randomUUID() // 26.2+ (protocol 776): ClientboundLoginFinishedPacket.sessionId; the serializer drops it on older protocols
     })

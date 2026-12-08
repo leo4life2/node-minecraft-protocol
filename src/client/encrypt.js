@@ -9,14 +9,25 @@ module.exports = function (client, options) {
   const yggdrasilServer = yggdrasil.server({ agent: options.agent, host: options.sessionServer || 'https://sessionserver.mojang.com' })
   client.once('encryption_begin', onEncryptionKeyRequest)
   client.on('apply_options', () => {
-    if (require('minecraft-data')(client.version).supportFeature('acknowledgedLoginOptions') && client.awaitingEncryption !== 'options') {
-      client.end('Unexpected login options')
+    if (require('minecraft-data')(client.version).supportFeature('acknowledgedLoginOptions') && client.awaitingEncryption?.packet !== 'apply_options') {
+      if (client.awaitingEncryption) client.awaitingEncryption.fail('Unexpected login options')
+      else client.end('Unexpected login options')
     }
   })
-  client.once('key', packet => {
+  client.on('key', packet => {
     if (require('minecraft-data')(client.version).supportFeature('acknowledgedLoginOptions')) {
+      // One offer per connection: the mark is set at the first key packet and never cleared.
+      const repeated = client.sessionKeyOffered === true
+      client.sessionKeyOffered = true
+      // A client that has asked to end answers nothing more; what is pending is only cleared.
+      if (client._endReason !== undefined || client.ended || client.serializer.writableEnded) {
+        return client.awaitingEncryption?.finish()
+      }
+      if (client.awaitingEncryption) return client.awaitingEncryption.fail('Unexpected session key')
+      if (repeated || options.protocolVersion !== 778 || client.state !== 'login' || client.cipher) {
+        return client.end('Unexpected session key')
+      }
       require('../transforms/sessionExchange').answerOffer(client, options, packet)
-        .catch(() => client.end('Session key exchange failed'))
     }
   })
 

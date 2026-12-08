@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto')
 const fetch = require('node-fetch')
-const { trafficKeys, offerEncryption, confirmEncryption } = require('./loginEncryption')
+const { trafficKeys, beginExchange, offerEncryption, confirmEncryption, endExchange } = require('./loginEncryption')
 
 function publicBytes (key) {
   return key.export({ type: 'spki', format: 'der' })
@@ -33,97 +33,179 @@ function base32Hex (bytes) {
   return result
 }
 
-// The pre-release transcript includes Mojang-specific bytes in addition to
-// X25519 and HKDF. Leave authentication disabled until the exact inputs are
-// available from SessionKeyExchange and SessionKeys in the pinned jar.
-function derive (isServer, facts) {
-  const input = exchange.transcript(facts)
-  function expand (info, size) {
-    return Buffer.from(crypto.hkdfSync('sha256', input.ikm, input.salt, info, size))
+const saltSuffix = Buffer.from('2c57d311d9daf28773382f892c0a48fc5e4ac355533c9a90', 'hex')
+const separator = Buffer.from('+')
+
+function transcript (facts) {
+  const nonce = Buffer.alloc(8)
+  nonce.writeBigInt64BE(BigInt(facts.salt))
+  const protocol = Buffer.alloc(4)
+  protocol.writeInt32BE(facts.protocol)
+  const peers = `a=${facts.serverId};b=${facts.username}`
+  const connection = `${peers};protocol=${facts.protocol}`
+  return {
+    ikm: facts.secret,
+    salt: Buffer.concat([nonce, saltSuffix]),
+    serverLabel: Buffer.from(`a_to_b;${connection}`),
+    clientLabel: Buffer.from(`b_to_a;${connection}`),
+    authenticationLabel: Buffer.from(`authenticate;${peers}`),
+    integrityLabel: Buffer.from(`verify;${peers}`),
+    integrityMessage: Buffer.concat([
+      protocol, separator, nonce, separator, Buffer.from([facts.shouldAuthenticate ? 1 : 2]), separator,
+      Buffer.from(facts.serverId), separator, facts.serverKey, separator,
+      Buffer.from(facts.username), separator, facts.clientKey
+    ]),
+    authenticationMessage: Buffer.concat([facts.serverKey, separator, facts.clientKey])
   }
-  const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest()
+}
+
+function hmac (key, data) {
+  return crypto.createHmac('sha256', key).update(data).digest()
+}
+
+// HKDF-SHA256 as RFC 5869 defines it (2.2 extract, 2.3 expand), on createHmac alone: the runtime is
+// asked for HMAC-SHA256 and not for hkdfSync.
+function hkdfExtract (salt, ikm) {
+  return hmac(salt.length ? salt : Buffer.alloc(32), ikm)
+}
+
+function hkdfExpand (key, info, size) {
+  if (!Number.isInteger(size) || size < 0 || size > 255 * 32) throw new RangeError('Invalid HKDF length')
+  const blocks = []
+  for (let block = Buffer.alloc(0); blocks.length * 32 < size;) {
+    block = hmac(key, Buffer.concat([block, info, Buffer.from([blocks.length + 1])]))
+    blocks.push(block)
+  }
+  return Buffer.concat(blocks).subarray(0, size)
+}
+
+function derive (isServer, facts) {
+  const input = transcript(facts)
+  const key = hkdfExtract(input.salt, input.ikm)
+  const expand = (info, size) => hkdfExpand(key, info, size)
   const digest = hmac(expand(input.integrityLabel, 32), input.integrityMessage)
   const session = hmac(expand(input.authenticationLabel, 32), input.authenticationMessage)
   const keys = trafficKeys(isServer, expand(input.serverLabel, 16), expand(input.clientLabel, 16), digest)
   return { keys, digest, sessionId: base32Hex(session.subarray(0, 25)) }
 }
 
-function service (options, requestUrl = fetch) {
+// A failure of the session service leaves this file as one of these fixed texts, one word per kind.
+// The request's own error is dropped: it can name the host and hold the request body.
+class SessionFailure extends Error {}
+const joinFailure = {
+  refused: 'Session join refused',
+  unreachable: 'Session join unreachable',
+  timeout: 'Session join timeout'
+}
+const verificationFailure = {
+  refused: 'Session verification refused',
+  unreachable: 'Session verification unreachable',
+  timeout: 'Session verification timeout'
+}
+
+async function answered (requestUrl, url, details, failure) {
+  try {
+    return await requestUrl(url, details)
+  } catch (err) {
+    throw new SessionFailure(err?.type === 'request-timeout' ? failure.timeout : failure.unreachable)
+  }
+}
+
+function service (options, requestUrl = fetch, signal) {
   const base = options.sessionServer || 'https://sessionserver.mojang.com'
-  const request = { agent: options.agent, redirect: 'error', timeout: 15000, size: 65536 }
+  const request = { signal, agent: options.agent, redirect: 'error', timeout: 15000, size: 65536 }
   return {
     async join (profile, sessionId) {
       const body = { accessToken: options.accessToken, selectedProfile: profile.id.replace(/-/g, ''), serverId: sessionId }
-      const response = await requestUrl(new URL('/session/minecraft/join', base), {
+      const response = await answered(requestUrl, new URL('/session/minecraft/join', base), {
         ...request, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-      })
-      if (!response.ok) throw new Error('Session join failed')
+      }, joinFailure)
+      if (!response.ok) throw new SessionFailure(joinFailure.refused)
     },
     async hasJoined (username, sessionId) {
       const url = new URL('/session/minecraft/hasJoined', base)
       url.search = new URLSearchParams({ username, serverId: sessionId }).toString()
-      const response = await requestUrl(url, request)
-      if (response.status !== 200) throw new Error('Session verification failed')
+      const response = await answered(requestUrl, url, request, verificationFailure)
+      if (response.status !== 200) throw new SessionFailure(verificationFailure.refused)
       return response.json()
     }
   }
 }
 
 async function answerOffer (client, options, offer) {
-  if (!exchange.transcript) return client.end('Pre-release session key derivation is unavailable')
-  client.awaitingEncryption = 'key'
-  const pair = crypto.generateKeyPairSync('x25519')
-  const clientKey = publicBytes(pair.publicKey)
-  const material = derive(false, {
-    salt: BigInt(offer.salt),
-    serverId: offer.serverId,
-    username: client.username,
-    profileId: (client.session?.selectedProfile?.id || client.uuid).replace(/-/g, '').toLowerCase(),
-    protocol: options.protocolVersion,
-    serverKey: offer.publicKey,
-    clientKey,
-    secret: sharedSecret(pair.privateKey, offer.publicKey)
-  })
-  if (offer.shouldAuthenticate) {
-    if (!client.session?.selectedProfile) throw new Error('Session profile required')
-    await exchange.service(options).join(client.session.selectedProfile, material.sessionId)
+  let login
+  try {
+    login = beginExchange(client)
+    const pair = crypto.generateKeyPairSync('x25519')
+    const clientKey = publicBytes(pair.publicKey)
+    const material = derive(false, {
+      ...offer,
+      protocol: options.protocolVersion,
+      username: client.username,
+      serverKey: offer.publicKey,
+      clientKey,
+      secret: sharedSecret(pair.privateKey, offer.publicKey)
+    })
+    if (offer.shouldAuthenticate) {
+      const profile = client.session?.selectedProfile
+      if (!profile) return login.fail('Session profile required')
+      if (!login.active()) return login.finish()
+      await exchange.service(options, undefined, login.signal).join(profile, material.sessionId)
+    }
+    if (!login.active()) return login.finish()
+    confirmEncryption(client, material.keys, login)
+    client.write('key', { publicKey: clientKey, digest: material.digest })
+  } catch (err) {
+    endExchange(client, err instanceof SessionFailure ? err.message : 'Session key exchange failed', login)
   }
-  if (client.ended) return
-  confirmEncryption(client, material.keys)
-  client.write('key', { publicKey: clientKey, digest: material.digest })
 }
 
-const offers = new WeakMap()
-function startOffer (client, server, options, profileId, ready) {
-  if (!exchange.transcript) return client.end('Pre-release session key derivation is unavailable')
-  let pair = offers.get(server)
-  if (!pair || pair.expires <= Date.now()) {
-    pair = { ...crypto.generateKeyPairSync('x25519'), expires: Date.now() + 60000 }
-    offers.set(server, pair)
+function startOffer (client, options, ready) {
+  try {
+    offerKey(client, options, ready)
+  } catch {
+    endExchange(client, 'Session verification failed')
   }
+}
+
+function offerKey (client, options, ready) {
+  const login = beginExchange(client)
+  const pair = crypto.generateKeyPairSync('x25519')
   const serverKey = publicBytes(pair.publicKey)
   const salt = crypto.randomBytes(8).readBigInt64BE()
-  const serverId = crypto.randomBytes(8).toString('hex')
+  const serverId = 'server'
+  const username = client.username
   async function verify ({ publicKey, digest }) {
-    const material = derive(true, {
-      salt,
-      serverId,
-      username: client.username,
-      profileId: profileId.replace(/-/g, '').toLowerCase(),
-      protocol: client.protocolVersion,
-      serverKey,
-      clientKey: publicKey,
-      secret: sharedSecret(pair.privateKey, publicKey)
-    })
-    if (!crypto.timingSafeEqual(material.digest, digest)) throw new Error('Session integrity check failed')
-    const profile = await exchange.service(options).hasJoined(client.username, material.sessionId)
-    if (!/^[0-9a-f]{32}$/i.test(profile?.id) || typeof profile.name !== 'string' ||
-      profile.name.toLowerCase() !== client.username.toLowerCase()) throw new Error('Invalid session profile')
-    if (client.ended) return
-    offerEncryption(client, material.keys, () => ready(profile))
+    try {
+      const material = derive(true, {
+        salt,
+        serverId,
+        username,
+        shouldAuthenticate: true,
+        protocol: client.protocolVersion,
+        serverKey,
+        clientKey: publicKey,
+        secret: sharedSecret(pair.privateKey, publicKey)
+      })
+      if (!crypto.timingSafeEqual(material.digest, digest)) return login.fail('Session integrity check failed')
+      const profile = await exchange.service(options, undefined, login.signal).hasJoined(username, material.sessionId)
+      if (!login.active()) return
+      if (typeof profile?.id !== 'string' || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(profile.id)) {
+        return login.fail('Invalid session profile')
+      }
+      const properties = profile.properties ?? []
+      if (!Array.isArray(properties) || !properties.every(p => typeof p?.name === 'string' &&
+        typeof p.value === 'string' && (p.signature == null || typeof p.signature === 'string'))) {
+        return login.fail('Invalid session profile')
+      }
+      const verified = { id: profile.id.replace(/-/g, ''), name: username, properties }
+      offerEncryption(client, material.keys, () => ready(verified), login)
+    } catch (err) {
+      login.fail(err instanceof SessionFailure ? err.message : 'Session verification failed')
+    }
   }
-  client.once('key', packet => verify(packet).catch(() => client.end('Session verification failed')))
+  login.expect('key', verify)
   client.write('key', { salt, serverId, publicKey: serverKey, shouldAuthenticate: true })
 }
 
-const exchange = module.exports = { transcript: null, service, sharedSecret, derive, answerOffer, startOffer }
+const exchange = module.exports = { transcript, service, sharedSecret, hkdfExtract, hkdfExpand, derive, answerOffer, startOffer }

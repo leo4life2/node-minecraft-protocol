@@ -5,7 +5,7 @@ const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
 const zlib = require('node:zlib')
 const { duplexPair } = require('node:stream')
-const { once } = require('node:events')
+const { once, EventEmitter } = require('node:events')
 const mc = require('../')
 const { trafficKeys, offerEncryption, confirmEncryption } = require('../src/transforms/loginEncryption')
 const { createCipher, createDecipher } = require('../src/transforms/encryption')
@@ -198,6 +198,9 @@ describe(version + ' offline login', function () {
       try {
         const [received] = await joined
         assert.equal(received.entityId, 1)
+        assert.equal(client.uuid, 'd6bc7dd6-eff4-3ef9-9e44-2af26c2b6ba2')
+        assert.equal(client.cipher, null)
+        assert.equal(peer.cipher, null)
         assert.equal(peer.connectionProperties._id, 'x +')
         assert.equal(peer.isTransfer, threshold === 0)
         assert.deepEqual(peer.modList, { 'maple:test': { 'maple:version': '1' } })
@@ -286,31 +289,14 @@ describe(version + ' directional encryption transport', function () {
   }
 })
 
-describe(version + ' session exchange with a synthetic transcript', function () {
+describe('26.4 released session exchange', function () {
   const exchange = require('../src/transforms/sessionExchange')
   const profile = { id: '00000000000040008000000000000001', name: 'Maple' }
+  const version = '26.4'
   const originalService = exchange.service
   afterEach(() => {
-    exchange.transcript = null
     exchange.service = originalService
   })
-
-  // These inputs exercise the negotiation independently of Mojang's unavailable
-  // transcript constants. They must never become defaults in the network library.
-  function fixtureTranscript (facts) {
-    const salt = Buffer.alloc(8)
-    salt.writeBigInt64BE(facts.salt)
-    return {
-      ikm: facts.secret,
-      salt,
-      serverLabel: Buffer.from('fixture server'),
-      clientLabel: Buffer.from('fixture client'),
-      integrityLabel: Buffer.from('fixture integrity'),
-      authenticationLabel: Buffer.from('fixture authentication'),
-      integrityMessage: Buffer.concat([facts.serverKey, facts.clientKey, Buffer.from(facts.profileId)]),
-      authenticationMessage: Buffer.from(facts.serverId + facts.username)
-    }
-  }
 
   it('matches the X25519 shared secret from RFC 7748 section 6.1', () => {
     const privateKey = crypto.createPrivateKey({
@@ -322,76 +308,128 @@ describe(version + ' session exchange with a synthetic transcript', function () 
     assert.equal(exchange.sharedSecret(privateKey, peer).toString('hex'), '4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742')
   })
 
-  it('checks HKDF against RFC 5869 case 1 and both HMACs against separate extract/expand code', () => {
-    const input = {
-      ikm: Buffer.alloc(22, 0x0b),
-      salt: Buffer.from('000102030405060708090a0b0c', 'hex'),
-      serverLabel: Buffer.from('f0f1f2f3f4f5f6f7f8f9', 'hex'),
-      clientLabel: Buffer.from('client'),
-      integrityLabel: Buffer.from('integrity'),
-      authenticationLabel: Buffer.from('session'),
-      integrityMessage: Buffer.from('Maple'),
-      authenticationMessage: Buffer.from('fixture')
+  it('matches the fixed released-game transcript for both roles', () => {
+    const bytes = start => Buffer.from(Array.from({ length: 32 }, (_, i) => start + i))
+    const spki = start => Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), bytes(start)])
+    const facts = {
+      protocol: 778,
+      serverId: 'server',
+      username: 'Maple',
+      salt: -0x102030405060709n,
+      shouldAuthenticate: true,
+      secret: bytes(0),
+      serverKey: spki(32),
+      clientKey: spki(64)
     }
-    exchange.transcript = () => input
-    const actual = exchange.derive(true, {})
-    assert.equal(actual.keys.outbound.key.toString('hex'), '3cb25f25faacd57a90434f64d0362f2a')
-    const mac = (key, data) => crypto.createHmac('sha256', key).update(data).digest()
-    const prk = mac(input.salt, input.ikm)
-    const block = info => mac(prk, Buffer.concat([info, Buffer.from([1])]))
-    assert.deepEqual(actual.keys.inbound.key, block(input.clientLabel).subarray(0, 16))
-    assert.deepEqual(actual.digest, mac(block(input.integrityLabel), input.integrityMessage))
-    const binary = [...mac(block(input.authenticationLabel), input.authenticationMessage).subarray(0, 25)]
-      .map(b => b.toString(2).padStart(8, '0')).join('')
-    assert.equal(actual.sessionId, binary.match(/.{5}/g).map(s => parseInt(s, 2).toString(32).toUpperCase()).join(''))
+    for (const server of [false, true]) {
+      const { keys, digest, sessionId } = exchange.derive(server, facts)
+      const down = server ? keys.outbound : keys.inbound
+      const up = server ? keys.inbound : keys.outbound
+      const all = Buffer.concat([down.key, up.key, digest, Buffer.from(sessionId), down.iv, up.iv])
+      assert.equal(crypto.createHash('sha256').update(all).digest('hex'),
+        '60fde408313f4dc0a068d5eab933b58ffc49a7fe705b158a8c6f43a36ca457b8')
+    }
   })
 
-  it('rejects an incorrect integrity digest before server-side session verification', async () => {
-    exchange.transcript = fixtureTranscript
-    let verified = 0
-    exchange.service = () => ({
-      async join () {},
-      async hasJoined () { verified++; return profile }
-    })
-    const [local, remote] = duplexPair()
-    const server = mc.createServer({ version, Server: MemoryServer, 'online-mode': true, keepAlive: false })
-    const peer = new mc.Client(true, version)
-    peer.setSocket(remote)
-    server.emit('connection', peer)
-    const client = mc.createClient({
-      version,
-      username: 'Maple',
-      stream: local,
-      keepAlive: false,
-      auth (client, options) {
-        client.username = 'Maple'
-        client.session = { selectedProfile: profile }
-        options.connect(client)
+  for (const fault of ['digest', 'profile', 'options']) {
+    it('stops before switching ciphers on a failed ' + fault, async () => {
+      let verified = 0
+      exchange.service = () => ({
+        async join () {},
+        async hasJoined () { verified++; return fault === 'profile' ? null : profile }
+      })
+      const [local, remote] = duplexPair()
+      const server = mc.createServer({ version, Server: MemoryServer, 'online-mode': true, keepAlive: false })
+      const peer = new mc.Client(true, version)
+      peer.setSocket(remote)
+      server.emit('connection', peer)
+      const client = mc.createClient({
+        version,
+        username: 'Maple',
+        stream: local,
+        keepAlive: false,
+        auth (client, options) {
+          client.username = 'Maple'
+          client.session = { selectedProfile: profile }
+          options.connect(client)
+        }
+      })
+      const write = client.write.bind(client)
+      client.write = (name, packet) => {
+        if (fault === 'digest' && name === 'key') packet.digest[0] ^= 1
+        return write(name, packet)
+      }
+      const offer = peer.write.bind(peer)
+      peer.write = (name, packet) => {
+        if (fault === 'options' && name === 'apply_options') packet.options = 2
+        return offer(name, packet)
+      }
+      try {
+        await once(fault === 'options' ? peer : client, 'end')
+        assert.equal(verified, fault === 'digest' ? 0 : 1)
+        assert.equal(client.cipher, null)
+        assert.equal(peer.cipher, null)
+        assert.equal(peer.state, 'login')
+      } finally {
+        local.destroy()
+        remote.destroy()
       }
     })
-    const write = client.write.bind(client)
-    client.write = (name, packet) => {
-      if (name === 'key') packet.digest[0] ^= 1
-      return write(name, packet)
-    }
-    try {
-      await once(client, 'end')
-      assert.equal(verified, 0)
-      assert.equal(peer.cipher, null)
-      assert.equal(peer.state, 'login')
-    } finally {
-      local.destroy()
-      remote.destroy()
-    }
-  })
+  }
+
+  for (const pending of ['join', 'hasJoined']) {
+    it('discards a late ' + pending + ' after the socket closes', async () => {
+      let settle, started, requestSignal
+      const entered = new Promise(resolve => { started = resolve })
+      const waiting = new Promise(resolve => { settle = resolve })
+      exchange.service = (_options, _fetch, signal) => ({
+        async join () { if (pending === 'join') { requestSignal = signal; started(); await waiting } },
+        async hasJoined () { requestSignal = signal; started(); await waiting; return profile }
+      })
+      const [local, remote] = duplexPair()
+      const server = mc.createServer({ version, Server: MemoryServer, keepAlive: false })
+      const peer = new mc.Client(true, version)
+      peer.setSocket(remote)
+      server.emit('connection', peer)
+      const client = mc.createClient({
+        version,
+        username: 'Maple',
+        stream: local,
+        keepAlive: false,
+        auth (client, options) {
+          client.username = profile.name
+          client.session = { selectedProfile: profile }
+          options.connect(client)
+        }
+      })
+      try {
+        await entered
+        const ended = Promise.all([once(client, 'end'), once(peer, 'end')])
+        local.destroy()
+        remote.destroy()
+        await ended
+        assert.equal(requestSignal.aborted, true)
+        settle()
+        await new Promise(resolve => setImmediate(resolve))
+        for (const endpoint of [client, peer]) {
+          assert.equal(endpoint.cipher, null)
+          assert.equal(endpoint.awaitingEncryption, undefined)
+        }
+      } finally {
+        settle()
+        local.destroy()
+        remote.destroy()
+      }
+    })
+  }
 
   for (const threshold of [-1, 0, 256]) {
     it('joins with a local session service and threshold ' + threshold, async () => {
-      exchange.transcript = fixtureTranscript
-      let joined; let checked = 0
+      let joined; let joins = 0; let checked = 0
+      const properties = [{ name: 'fixture', value: 'maple' }]
       exchange.service = () => ({
-        async join (who, id) { assert.equal(who.name, 'Maple'); joined = id },
-        async hasJoined (name, id) { assert.equal(name, 'Maple'); assert.equal(id, joined); checked++; return profile }
+        async join (who, id) { assert.equal(who.name, 'Maple'); joins++; joined = id },
+        async hasJoined (name, id) { assert.equal(name, 'Maple'); assert.equal(id, joined); checked++; return { id: profile.id, properties } }
       })
       const [local, remote] = duplexPair()
       const server = mc.createServer({
@@ -416,6 +454,8 @@ describe(version + ' session exchange with a synthetic transcript', function () 
           options.connect(client)
         }
       })
+      let success
+      client.once('success', packet => { success = packet })
       const cb = []; const sb = []
       for (const [endpoint, trace] of [[client, cb], [peer, sb]]) {
         endpoint.on('packet', (_, meta) => trace.push([meta.name, !!endpoint.cipher, endpoint.compressionThreshold]))
@@ -424,13 +464,419 @@ describe(version + ' session exchange with a synthetic transcript', function () 
       try {
         const [packet] = await once(client, 'login')
         assert.equal(packet.onlineMode, true)
+        assert.equal(joins, 1)
         assert.equal(checked, 1)
+        assert.equal(client.uuid.replace(/-/g, ''), profile.id)
+        assert.equal(peer.profile.id, profile.id)
+        assert.deepEqual(peer.profile.properties, properties)
+        assert.equal(success.properties[0].value, 'maple')
         assert.equal(joined.length, 40)
         assert.deepEqual(cb.find(row => row[0] === 'apply_options'), ['apply_options', false, -2])
         assert.deepEqual(sb.find(row => row[0] === 'options_applied'), ['options_applied', false, -2])
         assert.deepEqual(cb.find(row => row[0] === 'success'), ['success', true, -2])
         assert.deepEqual(sb.find(row => row[0] === 'login_acknowledged'), ['login_acknowledged', true, -2])
         assert.deepEqual(cb.at(-1), ['login', true, threshold < 0 ? -2 : threshold])
+      } finally {
+        local.destroy()
+        remote.destroy()
+      }
+    })
+  }
+
+  // The cases below follow the independent check of this exchange: the vectors of its JDK program,
+  // the refusals it exercised by hand in memory, and the mends that came after it.
+  const hex = text => Buffer.from(text, 'hex')
+  const x25519 = hex('302a300506032b656e032100')
+  const token = ['SENTINEL', 'access', 'token'].join('.')
+  const turn = () => new Promise(resolve => setImmediate(resolve))
+  async function until (condition) {
+    for (let turns = 0; turns < 5000 && !condition(); turns++) await turn()
+    assert.ok(condition(), 'the awaited condition never held')
+  }
+  function serverPair () {
+    const pair = crypto.generateKeyPairSync('x25519')
+    return { privateKey: pair.privateKey, publicKey: pair.publicKey.export({ type: 'spki', format: 'der' }) }
+  }
+  const offer = (publicKey, shouldAuthenticate, salt = 0x1122334455667788n) => ({ salt, serverId: 'server', publicKey, shouldAuthenticate })
+
+  it('matches the vectors of the JDK for both roles, account check on and off, without hkdfSync', () => {
+    const bytes = start => Buffer.from(Array.from({ length: 32 }, (_, i) => start + i))
+    // Made by the JDK's own KDF, Mac, XDH and Random. The last three use the RFC 7748 6.1 keys: server Alice, client Bob.
+    const real = {
+      protocol: 778,
+      serverId: 'server',
+      username: 'Notch_26',
+      secret: hex('4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742'),
+      serverKey: hex('302a300506032b656e0321008520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a'),
+      clientKey: hex('302a300506032b656e032100de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f')
+    }
+    const first = { username: 'Maple', secret: bytes(0), serverKey: Buffer.concat([x25519, bytes(32)]), clientKey: Buffer.concat([x25519, bytes(64)]) }
+    const vectors = [
+      [{ ...real, ...first, salt: -0x102030405060709n, shouldAuthenticate: true },
+        'e50dafeff00cc659123f767ec5043ffe', '7c783faf0e00323bbba7224c7d738e41', 'cd8965ba7e2ff63f11ac41c9f8004226dbe64013dba4fba90719b91d242de8dc',
+        'e03e8dc8ceecffd51c2ed9569a577bd4', '7414e783bb4eac265f6869c90f866ecd', '1OCNVF4OFEOMRQFPGI9PLBRF16SRFIID8SU6VCN2'],
+      [{ ...real, salt: -(2n ** 63n) + 5n, shouldAuthenticate: false },
+        'cfe7be21572407e07cad6f265bc1ecb6', 'f1247c02a94fd929084c41778fd20042', '713e90c686c0fddc7687ecf953e6e0807b45307c038af28a7df960ebc2580dee',
+        '170aa3058d79fb9cdfd6a8461db78bac', '8d6393ed5b50233306a738d832753cd3', '24L921UIDRS8E3JIHV0T5RA2N3KLF08R0N3644QE'],
+      [{ ...real, salt: 0x180000000n, shouldAuthenticate: true },
+        '606db7ecdab3c165adeca3a36a244d8a', 'be81321f39cc8f310ae77235cdd6da6a', '4e8c231bd9c51bd25a702ea2e99bed75e8c71637a81b355a3077482b1e703c7b',
+        'fc74e6d02b4b15022742d9ce6e6b1cf3', '34649f903b4ee969eca177024209ed84', 'Q2G3K8113HE4FJI0K2U170VV0OV0GUK80M4NS08M'],
+      [{ ...real, serverId: 'sérv;b=x', username: 'Maple', salt: -1n, shouldAuthenticate: true },
+        '7c4543453d0bdde49bebff126fc7872a', '221cbff49e1fdfd719dd50185e3ade8c', '18b75926973956ec64b1d624964085cd46cd5997f5956b342d99e561f25b50b0',
+        '8c5931ea9d0b89e5e4e38106ecc59672', '26fa19006b7000ccf41e0e074c25873e', 'F4L73VNTOCAIQLFL604ARLG9EKMSRI48A0132ASV']
+    ]
+    const hkdfSync = crypto.hkdfSync
+    crypto.hkdfSync = () => { throw new Error('hkdfSync is not to be used') }
+    try {
+      for (const [facts, ...expected] of vectors) {
+        for (const server of [false, true]) {
+          const { keys, digest, sessionId } = exchange.derive(server, facts)
+          const down = server ? keys.outbound : keys.inbound
+          const up = server ? keys.inbound : keys.outbound
+          assert.deepEqual([down.key, up.key, digest, down.iv, up.iv].map(part => part.toString('hex')).concat(sessionId), expected)
+        }
+      }
+    } finally {
+      crypto.hkdfSync = hkdfSync
+    }
+  })
+
+  it('extracts and expands as RFC 5869 does in its SHA-256 test cases 1 to 3', () => {
+    const run = start => Buffer.from(Array.from({ length: 80 }, (_, i) => start + i))
+    const cases = [
+      [Buffer.alloc(22, 0x0b), hex('000102030405060708090a0b0c'), hex('f0f1f2f3f4f5f6f7f8f9'), 42,
+        '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865'],
+      [run(0), run(0x60), run(0xb0), 82,
+        'b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87'],
+      [Buffer.alloc(22, 0x0b), Buffer.alloc(0), Buffer.alloc(0), 42,
+        '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8']
+    ]
+    for (const [ikm, salt, info, size, okm] of cases) {
+      assert.equal(exchange.hkdfExpand(exchange.hkdfExtract(salt, ikm), info, size).toString('hex'), okm)
+    }
+    assert.throws(() => exchange.hkdfExpand(Buffer.alloc(32), Buffer.alloc(0), 255 * 32 + 1), RangeError)
+  })
+
+  // A scripted server on a memory pair. The session service's HTTP is a stand-in that keeps each call's signal,
+  // client.end is recorded, and the exchange's 30-second deadlines are held so that a test can count the live
+  // ones and fire one by hand.
+  async function scripted (reply, body) {
+    const calls = []; const reasons = []; const errors = []; const deadlines = new Map()
+    const timers = [global.setTimeout, global.clearTimeout]
+    global.setTimeout = (fn, ms, ...rest) => {
+      const timer = timers[0](fn, ms, ...rest)
+      if (ms === 30000 && /beginExchange/.test(new Error().stack)) deadlines.set(timer, fn)
+      return timer
+    }
+    global.clearTimeout = timer => {
+      deadlines.delete(timer)
+      return timers[1](timer)
+    }
+    exchange.service = (options, _fetch, signal) => originalService(options, async (url, details) => {
+      calls.push(details.signal)
+      if (typeof reply === 'function') return reply(details)
+      if (reply instanceof Error) throw reply
+      return { ok: reply === 204, status: reply }
+    }, signal)
+    const [local, remote] = duplexPair()
+    const peer = new mc.Client(true, version)
+    peer.setSocket(remote)
+    peer.once('set_protocol', () => { peer.state = mc.states.LOGIN })
+    const started = once(peer, 'login_start')
+    const client = mc.createClient({
+      version,
+      username: 'Maple',
+      stream: local,
+      keepAlive: false,
+      auth (client, options) {
+        client.username = 'Maple'
+        client.session = { accessToken: token, selectedProfile: profile }
+        options.accessToken = token
+        options.connect(client)
+      }
+    })
+    client.on('error', err => errors.push(err.message))
+    const end = client.end
+    client.end = function (reason) {
+      reasons.push(reason)
+      return end.apply(this, arguments)
+    }
+    let offers = 0
+    client.on('key', () => offers++)
+    try {
+      await started
+      await body({ client, peer, remote, calls, reasons, deadlines, read: count => until(() => offers === count) })
+      assert.deepEqual(errors, [])
+    } finally {
+      [global.setTimeout, global.clearTimeout] = timers
+      clearTimeout(client.closeTimer)
+      local.destroy()
+      remote.destroy()
+    }
+  }
+  const pending = details => new Promise((resolve, reject) => {
+    details.signal.addEventListener('abort', () => reject(new Error('aborted')))
+  })
+
+  it('answers an offer with the account check off without the session service, and refuses an offer once encrypted', async () => {
+    await scripted(204, async ({ client, peer, calls, reasons, deadlines }) => {
+      const server = serverPair()
+      const salt = -0x0102030405060708n
+      const answered = once(peer, 'key')
+      peer.write('key', offer(server.publicKey, false, salt))
+      const [reply] = await answered
+      const material = exchange.derive(true, {
+        salt,
+        serverId: 'server',
+        username: 'Maple',
+        shouldAuthenticate: false,
+        protocol: 778,
+        serverKey: server.publicKey,
+        clientKey: reply.publicKey,
+        secret: exchange.sharedSecret(server.privateKey, reply.publicKey)
+      })
+      assert.deepEqual(reply.digest, material.digest)
+      const applied = once(peer, 'options_applied')
+      peer.write('apply_options', { options: 1 })
+      await applied
+      peer.setEncryptionDirections(material.keys)
+      await until(() => client.cipher)
+      assert.equal(deadlines.size, 0)
+      peer.write('key', offer(server.publicKey, true))
+      await until(() => reasons.length === 1)
+      assert.deepEqual(reasons, ['Unexpected session key'])
+      assert.equal(calls.length, 0)
+    })
+  })
+
+  const strangeKeys = {
+    'a malformed key': Buffer.concat([x25519, Buffer.alloc(28, 0x11)]),
+    'a key with a trailing byte': Buffer.concat([x25519, Buffer.from([9]), Buffer.alloc(32)]),
+    'a key of another curve (X448)': hex('3042300506032b656f0339009b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0'),
+    'a key of another kind (Ed25519)': hex('302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'),
+    'the low-order point 0': Buffer.concat([x25519, Buffer.alloc(32)]),
+    'the low-order point 1': Buffer.concat([x25519, Buffer.from([1]), Buffer.alloc(31)])
+  }
+  for (const [label, publicKey] of Object.entries(strangeKeys)) {
+    it('refuses ' + label + ' without asking the session service', async () => {
+      await scripted(204, async ({ peer, calls, reasons, deadlines }) => {
+        peer.write('key', offer(publicKey, true))
+        await until(() => reasons.length === 1)
+        assert.deepEqual(reasons, ['Session key exchange failed'])
+        assert.equal(calls.length, 0)
+        assert.equal(deadlines.size, 0)
+      })
+    })
+  }
+
+  for (const [second, reason] of [['key', 'Unexpected session key'], ['apply_options', 'Unexpected login options']]) {
+    it('refuses ' + (second === 'key' ? 'a second offer' : 'early options') + ' while the session request is pending', async () => {
+      await scripted(pending, async ({ peer, calls, reasons, deadlines }) => {
+        peer.write('key', offer(serverPair().publicKey, true))
+        await until(() => calls.length === 1)
+        peer.write(second, second === 'key' ? offer(serverPair().publicKey, true) : { options: 1 })
+        await until(() => reasons.length === 1)
+        assert.deepEqual(reasons, [reason])
+        assert.equal(calls.length, 1)
+        assert.equal(calls[0].aborted, true)
+        assert.equal(deadlines.size, 0)
+      })
+    })
+  }
+
+  for (const authenticated of [true, false]) {
+    it('ends at the deadline ' + (authenticated ? 'during the session request' : 'while it waits for the options'), async () => {
+      await scripted(pending, async ({ peer, calls, reasons, deadlines }) => {
+        const answered = authenticated ? until(() => calls.length === 1) : once(peer, 'key')
+        peer.write('key', offer(serverPair().publicKey, authenticated))
+        await answered
+        assert.equal(deadlines.size, 1)
+        for (const fire of [...deadlines.values()]) fire()
+        assert.deepEqual(reasons, ['Session exchange timeout'])
+        assert.deepEqual(calls.map(signal => signal.aborted), authenticated ? [true] : [])
+        assert.equal(deadlines.size, 0)
+      })
+    })
+  }
+
+  it('answers none of 21 further offers after it has refused one, and keeps no deadline', async () => {
+    await scripted(204, async ({ client, peer, calls, reasons, deadlines, read }) => {
+      const listeners = client.listenerCount('end')
+      peer.write('key', offer(strangeKeys['a malformed key'], true))
+      await until(() => reasons.length === 1)
+      for (let more = 0; more < 21; more++) peer.write('key', offer(serverPair().publicKey, true))
+      await read(22)
+      await turn()
+      assert.equal(calls.length, 0)
+      assert.equal(deadlines.size, 0)
+      assert.deepEqual(reasons, ['Session key exchange failed'])
+      assert.equal(client.listenerCount('end'), listeners)
+      assert.equal(client.awaitingEncryption, undefined)
+    })
+  })
+
+  it('answers no third offer after it has refused a second', async () => {
+    await scripted(pending, async ({ client, peer, calls, reasons, deadlines, read }) => {
+      peer.write('key', offer(serverPair().publicKey, true))
+      await until(() => calls.length === 1)
+      peer.write('key', offer(serverPair().publicKey, true))
+      await until(() => reasons.length === 1)
+      peer.write('key', offer(serverPair().publicKey, true))
+      await read(3)
+      await turn()
+      assert.equal(calls.length, 1)
+      assert.equal(deadlines.size, 0)
+      assert.deepEqual(reasons, ['Unexpected session key'])
+      assert.equal(client.awaitingEncryption, undefined)
+    })
+  })
+
+  it('answers one offer at most when 200 arrive in one read', async () => {
+    await scripted(pending, async ({ client, remote, calls, reasons, deadlines, read }) => {
+      const writer = mc.createSerializer({ state: 'login', isServer: true, version })
+      const frame = () => {
+        const packet = writer.createPacketBuffer({ name: 'key', params: offer(serverPair().publicKey, true) })
+        assert.ok(packet.length < 128) // so that the frame's length is one byte
+        return Buffer.concat([Buffer.from([packet.length]), packet])
+      }
+      remote.write(Buffer.concat(Array.from({ length: 200 }, frame)))
+      await read(200)
+      await turn()
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].aborted, true)
+      assert.equal(deadlines.size, 0)
+      assert.deepEqual(reasons, ['Unexpected session key'])
+      assert.equal(client.awaitingEncryption, undefined)
+    })
+  })
+
+  for (const own of ['a reason of its own', undefined]) {
+    it('answers no offer after it has ended ' + (own ? 'for a reason of its own' : 'without a reason'), async () => {
+      await scripted(204, async ({ client, peer, calls, reasons, deadlines, read }) => {
+        client.end(own)
+        peer.write('key', offer(serverPair().publicKey, true))
+        await read(1)
+        await turn()
+        assert.equal(calls.length, 0)
+        assert.equal(deadlines.size, 0)
+        assert.deepEqual(reasons, [own])
+        assert.equal(client.awaitingEncryption, undefined)
+      })
+    })
+  }
+
+  it('clears a pending exchange when the client ends for a reason of its own before the session service answers', async () => {
+    let release
+    const held = () => new Promise(resolve => { release = () => resolve({ ok: true, status: 204 }) })
+    await scripted(held, async ({ client, peer, calls, reasons, deadlines }) => {
+      let replies = 0
+      peer.on('key', () => replies++)
+      peer.write('key', offer(serverPair().publicKey, true))
+      await until(() => calls.length === 1)
+      client.end('a reason of its own')
+      release()
+      await turn()
+      await turn()
+      assert.equal(deadlines.size, 0)
+      assert.equal(client.awaitingEncryption, undefined)
+      assert.equal(replies, 0)
+      assert.deepEqual(reasons, ['a reason of its own'])
+    })
+  })
+
+  it('ends the connection through client.end when the exchange cannot start, and throws nothing', async () => {
+    const ended = []
+    const client = {
+      state: 'login',
+      socket: {},
+      serializer: {},
+      once () { throw new Error('fault') },
+      removeListener () {},
+      end (reason) { ended.push(reason) }
+    }
+    await exchange.answerOffer(client, { protocolVersion: 778 }, offer(serverPair().publicKey, false))
+    assert.deepEqual(ended, ['Session key exchange failed'])
+    assert.equal(client.awaitingEncryption, undefined)
+  })
+
+  it('destroys the socket when client.end itself fails, and still throws nothing', async () => {
+    let destroyed = 0
+    const client = {
+      state: 'login',
+      socket: { destroy () { destroyed++ } },
+      serializer: {},
+      once () {},
+      removeListener () {},
+      end () { throw new Error('fault') }
+    }
+    await exchange.answerOffer(client, { protocolVersion: 778 }, offer(strangeKeys['a malformed key'], false))
+    assert.equal(destroyed, 1)
+    assert.equal(client.awaitingEncryption, undefined)
+  })
+
+  it('ends the connection and does not rethrow into the packet emitter when a handler fails after the switch', () => {
+    const ended = []
+    const client = Object.assign(new EventEmitter(), {
+      state: 'login',
+      socket: {},
+      serializer: {},
+      write () {},
+      setEncryptionDirections () {},
+      end (reason) { ended.push(reason) }
+    })
+    offerEncryption(client, {}, () => { throw new Error('fault') })
+    assert.doesNotThrow(() => client.emit('options_applied', {}))
+    assert.deepEqual(ended, ['Session key exchange failed'])
+    assert.equal(client.awaitingEncryption, undefined)
+  })
+
+  const unreachable = Object.assign(new Error('request to https://sessionserver.invalid/session/minecraft/join failed, body ' + token), { type: 'system' })
+  const redirected = Object.assign(new Error('uri requested responds with a redirect: https://sessionserver.invalid/'), { type: 'no-redirect' })
+  const timedOut = Object.assign(new Error('network timeout at: https://sessionserver.invalid/'), { type: 'request-timeout' })
+  for (const [label, reply, kind] of [['a 403 answer', 403, 'refused'], ['a failed request', unreachable, 'unreachable'],
+    ['a refused redirect', redirected, 'unreachable'], ['a request timeout', timedOut, 'timeout']]) {
+    it('ends with the one word "' + kind + '" on ' + label + ' to the session join', async () => {
+      await scripted(reply, async ({ peer, calls, reasons, deadlines }) => {
+        peer.write('key', offer(serverPair().publicKey, true))
+        await until(() => reasons.length === 1)
+        assert.deepEqual(reasons, ['Session join ' + kind])
+        assert.equal(calls.length, 1)
+        assert.equal(deadlines.size, 0)
+      })
+    })
+  }
+
+  for (const [label, reply, kind] of [['a 204 answer', 204, 'refused'], ['a failed request', unreachable, 'unreachable'],
+    ['a request timeout', timedOut, 'timeout']]) {
+    it('ends with the one word "' + kind + '" on ' + label + ' to the library server\'s verification', async () => {
+      exchange.service = (options, _fetch, signal) => ({
+        async join () {},
+        hasJoined: originalService(options, async () => {
+          if (reply instanceof Error) throw reply
+          return { ok: true, status: reply }
+        }, signal).hasJoined
+      })
+      const [local, remote] = duplexPair()
+      const server = mc.createServer({ version, Server: MemoryServer, 'online-mode': true, keepAlive: false })
+      const peer = new mc.Client(true, version)
+      peer.setSocket(remote)
+      server.emit('connection', peer)
+      const client = mc.createClient({
+        version,
+        username: 'Maple',
+        stream: local,
+        keepAlive: false,
+        auth (client, options) {
+          client.username = 'Maple'
+          client.session = { selectedProfile: profile }
+          options.connect(client)
+        }
+      })
+      try {
+        await once(client, 'end')
+        assert.equal(peer._endReason, 'Session verification ' + kind)
+        assert.equal(peer.cipher, null)
+        assert.equal(peer.awaitingEncryption, undefined)
       } finally {
         local.destroy()
         remote.destroy()
@@ -476,8 +922,8 @@ describe(version + ' connection and session properties', function () {
     assert.equal(requests[1].url.searchParams.get('username'), 'Maple')
   })
 
-  it('rejects online login before requesting a session when the Mojang transcript is missing', async () => {
-    const exchange = require('../src/transforms/sessionExchange')
+  it('requires a session profile when the released server requests authentication', async () => {
+    const version = '26.4'
     const [local, remote] = duplexPair()
     const server = mc.createServer({
       version, Server: MemoryServer, 'online-mode': true, keepAlive: false
@@ -487,9 +933,8 @@ describe(version + ' connection and session properties', function () {
     server.emit('connection', peer)
     const client = mc.createClient({ version, username: 'Maple', stream: local, auth: 'offline', keepAlive: false })
     try {
-      assert.equal(exchange.transcript, null)
-      await once(client, 'end')
-      assert.match(peer._endReason, /derivation is unavailable/)
+      await once(peer, 'end')
+      assert.equal(client._endReason, 'Session profile required')
       assert.equal(client.cipher, null)
     } finally {
       local.destroy()
