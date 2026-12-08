@@ -351,6 +351,7 @@ describe('26.4 released session exchange', function () {
         auth (client, options) {
           client.username = 'Maple'
           client.session = { selectedProfile: profile }
+          options.haveCredentials = true
           options.connect(client)
         }
       })
@@ -399,6 +400,7 @@ describe('26.4 released session exchange', function () {
         auth (client, options) {
           client.username = profile.name
           client.session = { selectedProfile: profile }
+          options.haveCredentials = true
           options.connect(client)
         }
       })
@@ -451,6 +453,7 @@ describe('26.4 released session exchange', function () {
         auth (client, options) {
           client.username = 'Maple'
           client.session = { selectedProfile: profile }
+          options.haveCredentials = true
           options.connect(client)
         }
       })
@@ -559,8 +562,8 @@ describe('26.4 released session exchange', function () {
 
   // A scripted server on a memory pair. The session service's HTTP is a stand-in that keeps each call's signal,
   // client.end is recorded, and the exchange's 30-second deadlines are held so that a test can count the live
-  // ones and fire one by hand.
-  async function scripted (reply, body) {
+  // ones and fire one by hand. The client is signed in with a profile unless `auth` names another sign-in.
+  async function scripted (reply, body, auth) {
     const calls = []; const reasons = []; const errors = []; const deadlines = new Map()
     const timers = [global.setTimeout, global.clearTimeout]
     global.setTimeout = (fn, ms, ...rest) => {
@@ -592,8 +595,10 @@ describe('26.4 released session exchange', function () {
         client.username = 'Maple'
         client.session = { accessToken: token, selectedProfile: profile }
         options.accessToken = token
+        options.haveCredentials = true
         options.connect(client)
-      }
+      },
+      ...(auth ? { auth } : {})
     })
     client.on('error', err => errors.push(err.message))
     const end = client.end
@@ -646,6 +651,96 @@ describe('26.4 released session exchange', function () {
       await until(() => reasons.length === 1)
       assert.deepEqual(reasons, ['Unexpected session key'])
       assert.equal(calls.length, 0)
+    })
+  })
+
+  // The offer asks for the account check. A client without credentials asks the session service nothing and
+  // answers the offer, as the older road sends its key response without a join: the server decides.
+  const derivedBy = (server, salt, reply) => exchange.derive(true, {
+    salt,
+    serverId: 'server',
+    username: 'Maple',
+    shouldAuthenticate: true,
+    protocol: 778,
+    serverKey: server.publicKey,
+    clientKey: reply.publicKey,
+    secret: exchange.sharedSecret(server.privateKey, reply.publicKey)
+  })
+
+  it('answers an offer with the account check on without the session service when it has no credentials', async () => {
+    await scripted(204, async ({ client, peer, calls, reasons, deadlines }) => {
+      const server = serverPair()
+      const salt = 0x0807060504030201n
+      let reply
+      peer.once('key', packet => { reply = packet })
+      peer.write('key', offer(server.publicKey, true, salt))
+      await until(() => reply || reasons.length)
+      assert.deepEqual(reasons, [])
+      assert.equal(calls.length, 0)
+      const material = derivedBy(server, salt, reply)
+      assert.deepEqual(reply.digest, material.digest)
+      const applied = once(peer, 'options_applied')
+      peer.write('apply_options', { options: 1 })
+      await applied
+      peer.setEncryptionDirections(material.keys)
+      await until(() => client.cipher)
+      assert.equal(deadlines.size, 0)
+      const fromClient = once(peer, 'login_acknowledged')
+      client.write('login_acknowledged', {})
+      await fromClient
+      const fromServer = once(client, 'setup_compression')
+      peer.write('setup_compression', { threshold: 256 })
+      await fromServer
+      assert.equal(client.session, undefined)
+      assert.equal(client.ended, false)
+      assert.deepEqual(reasons, [])
+      assert.equal(calls.length, 0)
+    }, 'offline')
+  })
+
+  it('requires a session profile of a client with credentials when the offer asks for the account check', async () => {
+    await scripted(204, async ({ client, peer, calls, reasons, deadlines }) => {
+      let replies = 0
+      peer.on('key', () => replies++)
+      peer.write('key', offer(serverPair().publicKey, true))
+      await until(() => reasons.length === 1)
+      await turn()
+      assert.deepEqual(reasons, ['Session profile required'])
+      assert.equal(calls.length, 0)
+      assert.equal(replies, 0)
+      assert.equal(client.cipher, null)
+      assert.equal(deadlines.size, 0)
+    }, (client, options) => {
+      client.username = 'Maple'
+      client.uuid = '00000000-0000-4000-8000-000000000001'
+      client.session = { accessToken: token }
+      options.accessToken = token
+      options.haveCredentials = true
+      options.connect(client)
+    })
+  })
+
+  it('joins once with its profile before it answers an offer with the account check on when it has credentials', async () => {
+    const bodies = []
+    const served = details => { bodies.push(JSON.parse(details.body)); return { ok: true, status: 204 } }
+    await scripted(served, async ({ client, peer, calls, reasons, deadlines }) => {
+      const server = serverPair()
+      const salt = 0x0102030405060708n
+      const answered = once(peer, 'key')
+      peer.write('key', offer(server.publicKey, true, salt))
+      const [reply] = await answered
+      const material = derivedBy(server, salt, reply)
+      assert.deepEqual(reply.digest, material.digest)
+      assert.equal(calls.length, 1)
+      assert.deepEqual(bodies, [{ accessToken: token, selectedProfile: profile.id, serverId: material.sessionId }])
+      const applied = once(peer, 'options_applied')
+      peer.write('apply_options', { options: 1 })
+      await applied
+      peer.setEncryptionDirections(material.keys)
+      await until(() => client.cipher)
+      assert.equal(deadlines.size, 0)
+      assert.deepEqual(reasons, [])
+      assert.equal(calls.length, 1)
     })
   })
 
@@ -869,6 +964,7 @@ describe('26.4 released session exchange', function () {
         auth (client, options) {
           client.username = 'Maple'
           client.session = { selectedProfile: profile }
+          options.haveCredentials = true
           options.connect(client)
         }
       })
@@ -922,8 +1018,15 @@ describe(version + ' connection and session properties', function () {
     assert.equal(requests[1].url.searchParams.get('username'), 'Maple')
   })
 
-  it('requires a session profile when the released server requests authentication', async () => {
+  it('answers the released server\'s request for authentication without credentials, and the server refuses', async () => {
     const version = '26.4'
+    const exchange = require('../src/transforms/sessionExchange')
+    const originalService = exchange.service
+    const requests = []
+    exchange.service = (options, _fetch, signal) => originalService(options, async url => {
+      requests.push(url.pathname)
+      return { ok: true, status: 204 }
+    }, signal)
     const [local, remote] = duplexPair()
     const server = mc.createServer({
       version, Server: MemoryServer, 'online-mode': true, keepAlive: false
@@ -933,10 +1036,15 @@ describe(version + ' connection and session properties', function () {
     server.emit('connection', peer)
     const client = mc.createClient({ version, username: 'Maple', stream: local, auth: 'offline', keepAlive: false })
     try {
-      await once(peer, 'end')
-      assert.equal(client._endReason, 'Session profile required')
+      const [reason] = await once(client, 'end')
+      assert.deepEqual(requests, ['/session/minecraft/hasJoined'])
+      assert.equal(peer._endReason, 'Session verification refused')
+      assert.equal(reason, 'socketClosed')
+      assert.equal(client._endReason, undefined)
       assert.equal(client.cipher, null)
+      assert.equal(peer.cipher, null)
     } finally {
+      exchange.service = originalService
       local.destroy()
       remote.destroy()
     }

@@ -1,6 +1,7 @@
 'use strict'
 
 const crypto = require('node:crypto')
+const debug = require('debug')('minecraft-protocol')
 const fetch = require('node-fetch')
 const { trafficKeys, beginExchange, offerEncryption, confirmEncryption, endExchange } = require('./loginEncryption')
 
@@ -146,11 +147,15 @@ async function answerOffer (client, options, offer) {
       clientKey,
       secret: sharedSecret(pair.privateKey, offer.publicKey)
     })
-    if (offer.shouldAuthenticate) {
+    if (offer.shouldAuthenticate && options.haveCredentials) {
       const profile = client.session?.selectedProfile
       if (!profile) return login.fail('Session profile required')
       if (!login.active()) return login.finish()
       await exchange.service(options, undefined, login.signal).join(profile, material.sessionId)
+    } else if (offer.shouldAuthenticate) {
+      // Without credentials there is nothing to join with: no call to the session service. The offer is answered
+      // as the older road (src/client/encrypt.js) sends its key response without a join, and the server decides.
+      debug('This server asks for the account check and you are providing no credentials, the authentication will probably fail')
     }
     if (!login.active()) return login.finish()
     confirmEncryption(client, material.keys, login)
