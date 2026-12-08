@@ -2,6 +2,7 @@
 
 const Client = require('./client')
 const states = require('./states')
+const { intentionHost, intentionVersion } = require('./datatypes/connectionAddress')
 const tcpDns = require('./client/tcp_dns')
 
 module.exports = cbPing
@@ -21,7 +22,7 @@ function cbPing (options, cb) {
 function ping (options) {
   options.host = options.host || 'localhost'
   options.port = options.port || 25565
-  const optVersion = options.version || require('./version').defaultVersion
+  const optVersion = intentionVersion(options)
   const mcData = require('minecraft-data')(optVersion)
   const version = mcData.version
   options.majorVersion = version.majorVersion
@@ -87,7 +88,7 @@ function ping (options) {
     client.on('connect', function () {
       client.write('set_protocol', {
         protocolVersion: options.protocolVersion,
-        serverHost: options.host,
+        serverHost: mcData.supportFeature('acknowledgedLoginOptions') ? intentionHost(options.host, options) : options.host,
         serverPort: options.port,
         nextState: 1
       })

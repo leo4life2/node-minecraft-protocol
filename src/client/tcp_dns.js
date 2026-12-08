@@ -1,11 +1,14 @@
 const net = require('net')
 const dns = require('dns')
+const { intentionVersion, prepareAddress, originalAddress } = require('../datatypes/connectionAddress')
 
 module.exports = function (client, options) {
   // Default options
   options.port = options.port || 25565
   options.host = options.host || 'localhost'
 
+  const usesProperties = require('minecraft-data')(intentionVersion(options))?.supportFeature('acknowledgedLoginOptions')
+  if (usesProperties) prepareAddress(options)
   if (!options.connect) {
     options.connect = (client) => {
       // Use stream if provided
@@ -30,6 +33,9 @@ module.exports = function (client, options) {
 
           // SRV Lookup resolved conrrectly
           if (addresses && addresses.length > 0) {
+            if (usesProperties && (options.host !== addresses[0].name || options.port !== addresses[0].port)) {
+              options.originalAddress = originalAddress(options.host, options.port)
+            }
             options.host = addresses[0].name
             options.port = addresses[0].port
             client.setSocket(net.connect(addresses[0].port, addresses[0].name))

@@ -1,6 +1,7 @@
 'use strict'
 
 const states = require('../states')
+const { intentionHost } = require('../datatypes/connectionAddress')
 
 module.exports = function (client, options) {
   client.on('connect', onConnect)
@@ -18,11 +19,13 @@ module.exports = function (client, options) {
       if (client.tagHost) taggedHost += client.tagHost
       if (options.fakeHost) taggedHost = options.fakeHost
 
+      const usesProperties = mcData.supportFeature('acknowledgedLoginOptions')
+      if (usesProperties) taggedHost = intentionHost(taggedHost, options)
       client.write('set_protocol', {
         protocolVersion: options.protocolVersion,
         serverHost: taggedHost,
         serverPort: options.port,
-        nextState: 2
+        nextState: usesProperties && options.transfer ? 3 : 2
       })
       client.state = states.LOGIN
       client.write('login_start', {

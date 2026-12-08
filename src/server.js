@@ -8,7 +8,7 @@ const nbt = require('prismarine-nbt')
 const { createSerializer } = require('./transforms/serializer')
 
 class Server extends EventEmitter {
-  constructor (version, customPackets, hideErrors = false) {
+  constructor (version, customPackets, hideErrors = false, commandRegistries) {
     super()
     this.version = version
     this.socketServer = null
@@ -16,8 +16,9 @@ class Server extends EventEmitter {
     this.decipher = null
     this.clients = {}
     this.customPackets = customPackets
+    this.commandRegistries = commandRegistries
     this.hideErrors = hideErrors
-    this.serializer = createSerializer({ state: 'play', isServer: true, version, customPackets })
+    this.serializer = createSerializer({ state: 'play', isServer: true, version, customPackets, commandRegistries })
   }
 
   listen (port, host) {
@@ -25,7 +26,7 @@ class Server extends EventEmitter {
     let nextId = 0
     self.socketServer = net.createServer()
     self.socketServer.on('connection', socket => {
-      const client = new Client(true, this.version, this.customPackets, this.hideErrors)
+      const client = new Client(true, this.version, this.customPackets, this.hideErrors, this.commandRegistries)
       client._end = client.end
       client.end = function end (endReason, fullReason) {
         if (client.state === states.PLAY) {

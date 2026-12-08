@@ -25,32 +25,34 @@ function implementationOf (ciphers) {
 }
 
 function createCipher (secret, options) {
+  const iv = options?.iv ?? secret
   const implementation = implementationOf(options && options.ciphers)
   if (implementation === IMPLEMENTATIONS.cfb8) {
-    const cipher = crypto.createCipheriv(NATIVE_CFB8, secret, secret)
+    const cipher = crypto.createCipheriv(NATIVE_CFB8, secret, iv)
     cipher.implementation = implementation
     return cipher
   }
-  if (implementation === IMPLEMENTATIONS.ecb) return new EcbCipher(secret)
-  return new Cipher(secret)
+  if (implementation === IMPLEMENTATIONS.ecb) return new EcbCipher(secret, iv)
+  return new Cipher(secret, iv)
 }
 
 function createDecipher (secret, options) {
+  const iv = options?.iv ?? secret
   const implementation = implementationOf(options && options.ciphers)
   if (implementation === IMPLEMENTATIONS.cfb8) {
-    const decipher = crypto.createDecipheriv(NATIVE_CFB8, secret, secret)
+    const decipher = crypto.createDecipheriv(NATIVE_CFB8, secret, iv)
     decipher.implementation = implementation
     return decipher
   }
-  if (implementation === IMPLEMENTATIONS.ecb) return new EcbDecipher(secret)
-  return new Decipher(secret)
+  if (implementation === IMPLEMENTATIONS.ecb) return new EcbDecipher(secret, iv)
+  return new Decipher(secret, iv)
 }
 
 class Cipher extends Transform {
-  constructor (secret) {
+  constructor (secret, iv) {
     super()
     this.implementation = IMPLEMENTATIONS.js
-    this.aes = new aesjs.ModeOfOperation.cfb(secret, secret, 1) // eslint-disable-line new-cap
+    this.aes = new aesjs.ModeOfOperation.cfb(secret, iv, 1) // eslint-disable-line new-cap
   }
 
   _transform (chunk, enc, cb) {
@@ -64,10 +66,10 @@ class Cipher extends Transform {
 }
 
 class Decipher extends Transform {
-  constructor (secret) {
+  constructor (secret, iv) {
     super()
     this.implementation = IMPLEMENTATIONS.js
-    this.aes = new aesjs.ModeOfOperation.cfb(secret, secret, 1) // eslint-disable-line new-cap
+    this.aes = new aesjs.ModeOfOperation.cfb(secret, iv, 1) // eslint-disable-line new-cap
   }
 
   _transform (chunk, enc, cb) {
@@ -91,11 +93,11 @@ function createBlockCipher (secret) {
 // CFB8 encryption is sequential: ciphertext byte i feeds the register of
 // byte i + 1. Serverbound traffic is small, so one block call per byte.
 class EcbCipher extends Transform {
-  constructor (secret) {
+  constructor (secret, iv) {
     super()
     this.implementation = IMPLEMENTATIONS.ecb
     this.ecb = createBlockCipher(secret)
-    this.register = Buffer.from(secret)
+    this.register = Buffer.from(iv)
   }
 
   _transform (chunk, enc, cb) {
@@ -120,11 +122,11 @@ class EcbCipher extends Transform {
 // all known up front, so plaintext byte i = C[i] XOR E_k(window i)[0] with
 // every window encrypted in ONE native call over their concatenation.
 class EcbDecipher extends Transform {
-  constructor (secret) {
+  constructor (secret, iv) {
     super()
     this.implementation = IMPLEMENTATIONS.ecb
     this.ecb = createBlockCipher(secret)
-    this.register = Buffer.from(secret)
+    this.register = Buffer.from(iv)
     this.scratch = null
   }
 

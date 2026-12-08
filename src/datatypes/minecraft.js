@@ -5,7 +5,7 @@ const UUID = require('uuid-1345')
 const zlib = require('zlib')
 const [readVarInt, writeVarInt, sizeOfVarInt] = require('protodef').types.varint
 const [readLpVec3, writeLpVec3, sizeOfLpVec3] = require('./lpVec3')
-const [readVecDelta, writeVecDelta, sizeOfVecDelta] = require('./vecDelta')
+const vecDelta = require('./vecDelta')
 
 module.exports = {
   varlong: [readVarLong, writeVarLong, sizeOfVarLong],
@@ -15,7 +15,8 @@ module.exports = {
   entityMetadataLoop: [readEntityMetadata, writeEntityMetadata, sizeOfEntityMetadata],
   topBitSetTerminatedArray: [readTopBitSetTerminatedArray, writeTopBitSetTerminatedArray, sizeOfTopBitSetTerminatedArray],
   lpVec3: [readLpVec3, writeLpVec3, sizeOfLpVec3],
-  VecDelta: [readVecDelta, writeVecDelta, sizeOfVecDelta]
+  VecDelta: vecDelta,
+  VecDeltaWithStart: vecDelta.withStartFlag
 }
 const PartialReadError = require('protodef').utils.PartialReadError
 

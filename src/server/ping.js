@@ -1,6 +1,6 @@
 const endianToggle = require('endian-toggle')
 
-module.exports = function (client, server, { beforePing = null, version, fallbackVersion }) {
+module.exports = function (client, server, { beforePing = null, version, fallbackVersion, contact }) {
   client.once('ping_start', onPing)
   client.once('legacy_server_list_ping', onLegacyPing)
 
@@ -37,6 +37,10 @@ module.exports = function (client, server, { beforePing = null, version, fallbac
       },
       description: server.motdMsg ?? { text: server.motd },
       favicon: server.favicon
+    }
+
+    if (contact !== undefined && client._supportFeature('acknowledgedLoginOptions')) {
+      response.contact = contact
     }
 
     function answerToPing (err, response) {

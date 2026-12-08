@@ -49,6 +49,14 @@ module.exports = function (client, options) {
   }
 
   function onCustomPayload (packet) {
+    if (client.isServer && client.state === 'configuration' && packet.channel === 'minecraft:mod_list' &&
+        client.supportFeature?.('acknowledgedLoginOptions')) {
+      client.modList = Object.fromEntries(packet.data.map(({ id, properties }) => [
+        id, Object.fromEntries(properties.map(({ id, value }) => [id, value]))
+      ]))
+      client.emit('minecraft:mod_list', client.modList)
+      return
+    }
     const channel = channels.find(function (channel) {
       return channel === packet.channel
     })

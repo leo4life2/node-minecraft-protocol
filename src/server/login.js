@@ -28,6 +28,7 @@ module.exports = function (client, server, options) {
     }
   } = options
 
+  let stagedThreshold
   let serverId
 
   client.on('error', function (err) {
@@ -85,6 +86,14 @@ module.exports = function (client, server, options) {
       }
     }
 
+    if (needToVerify && client.supportFeature('acknowledgedLoginOptions')) {
+      return require('../transforms/sessionExchange').startOffer(client, server, options, packet.playerUUID, profile => {
+        client.uuid = profile.id.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5')
+        client.username = profile.name
+        client.profile = profile
+        loginClient()
+      })
+    }
     if (needToVerify) {
       serverId = crypto.randomBytes(4).toString('hex')
       client.verifyToken = crypto.randomBytes(4)
@@ -172,11 +181,16 @@ module.exports = function (client, server, options) {
 
   function loginClient () {
     const isException = !!server.onlineModeExceptions[client.username.toLowerCase()]
-    if (onlineMode === false || isException) {
+    const usesOptions = client.supportFeature('acknowledgedLoginOptions')
+    if (usesOptions ? !client.profile : (onlineMode === false || isException)) {
       client.uuid = uuid.nameToMcOfflineUUID(client.username)
     }
     options.beforeLogin?.(client)
-    if (client.protocolVersion >= 27) { // 14w28a (27) added whole-protocol compression (http://wiki.vg/Protocol_History#14w28a), earlier versions per-packet compressed TODO: refactor into minecraft-data
+    if (usesOptions) {
+      stagedThreshold = options.compressionThreshold ?? 256
+      if (!Number.isInteger(stagedThreshold) || stagedThreshold > 0x7fffffff) throw new RangeError('Invalid compression threshold')
+      if (stagedThreshold >= 0) client.write('setup_compression', { threshold: stagedThreshold })
+    } else if (client.protocolVersion >= 27) { // 14w28a (27) added whole-protocol compression (http://wiki.vg/Protocol_History#14w28a), earlier versions per-packet compressed TODO: refactor into minecraft-data
       client.write('compress', { threshold: 256 }) // Default threshold is 256
       client.compressionThreshold = 256
     }
@@ -185,6 +199,7 @@ module.exports = function (client, server, options) {
       uuid: client.uuid,
       username: client.username,
       properties: [],
+      ...(usesOptions && { options: stagedThreshold >= 0 ? 2 : 0 }),
       sessionId: crypto.randomUUID() // 26.2+ (protocol 776): ClientboundLoginFinishedPacket.sessionId; the serializer drops it on older protocols
     })
     if (client.supportFeature('hasConfigurationState')) {
@@ -194,7 +209,7 @@ module.exports = function (client, server, options) {
     }
     client.settings = {}
 
-    if (client.supportFeature('chainedChatWithHashing')) { // 1.19.1+
+    if (!usesOptions && client.supportFeature('chainedChatWithHashing')) { // 1.19.1+
       const jsonMotd = JSON.stringify(server.motdMsg ?? { text: server.motd })
       const nbtMotd = nbt.comp({ text: nbt.string(server.motd) })
       client.write('server_data', {
@@ -207,8 +222,10 @@ module.exports = function (client, server, options) {
       })
     }
 
-    clearTimeout(loginKickTimer)
-    loginKickTimer = null
+    if (!usesOptions) {
+      clearTimeout(loginKickTimer)
+      loginKickTimer = null
+    }
 
     server.playerCount += 1
     client.once('end', function () {
@@ -223,6 +240,11 @@ module.exports = function (client, server, options) {
   }
 
   function onClientLoginAck () {
+    if (client.supportFeature('acknowledgedLoginOptions')) {
+      clearTimeout(loginKickTimer)
+      loginKickTimer = null
+      if (stagedThreshold >= 0) client.compressionThreshold = stagedThreshold
+    }
     client.state = states.CONFIGURATION
     if (client.supportFeature('segmentedRegistryCodecData')) {
       for (const key in options.registryCodec) {

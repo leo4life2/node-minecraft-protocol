@@ -22,8 +22,9 @@ const HANDLER_CRITICAL_PACKETS = new Set(['keep_alive', 'login', 'position', 're
 const HANDLER_INVENTORY_PACKETS = new Set(['window_items', 'set_slot', 'entity_equipment'])
 
 class Client extends EventEmitter {
-  constructor (isServer, version, customPackets, hideErrors = false) {
+  constructor (isServer, version, customPackets, hideErrors = false, commandRegistries) {
     super()
+    this.commandRegistries = commandRegistries ? { ...commandRegistries } : undefined
     this.customPackets = customPackets
     this.version = version
     this.isServer = !!isServer
@@ -49,7 +50,7 @@ class Client extends EventEmitter {
   }
 
   setSerializer (state) {
-    this.serializer = createSerializer({ isServer: this.isServer, version: this.version, state, customPackets: this.customPackets })
+    this.serializer = createSerializer({ isServer: this.isServer, version: this.version, state, customPackets: this.customPackets, commandRegistries: this.commandRegistries })
     this.deserializer = createDeserializer({
       isServer: this.isServer,
       version: this.version,
@@ -57,6 +58,7 @@ class Client extends EventEmitter {
       packetsToParse:
       this.packetsToParse,
       customPackets: this.customPackets,
+      commandRegistries: this.commandRegistries,
       noErrorLogging: this.hideErrors
     })
 
@@ -295,6 +297,8 @@ class Client extends EventEmitter {
   set state (newProperty) {
     const oldProperty = this.protocolState
     this.protocolState = newProperty
+    this.writeLoginFrame = (newProperty === states.HANDSHAKING || newProperty === states.LOGIN) &&
+      require('minecraft-data')(this.version)?.supportFeature('acknowledgedLoginOptions')
 
     if (this.serializer) {
       if (!this.compressor) {
@@ -307,6 +311,10 @@ class Client extends EventEmitter {
 
       this.serializer.removeAllListeners()
       this.deserializer.removeAllListeners()
+    }
+    if (newProperty === states.CONFIGURATION && !this.commandRegistries &&
+        require('minecraft-data')(this.version).supportFeature('acknowledgedLoginOptions')) {
+      this.commandRegistries = {}
     }
     this.setSerializer(this.protocolState)
 
@@ -386,15 +394,26 @@ class Client extends EventEmitter {
   }
 
   setEncryption (sharedSecret) {
-    if (this.cipher != null) { this.emit('error', new Error('Set encryption twice!')) }
-    this.cipher = createCipher(sharedSecret)
+    const legacy = { key: sharedSecret, iv: sharedSecret }
+    this.setEncryptionDirections({ inbound: legacy, outbound: legacy }, false)
+  }
+
+  setEncryptionDirections ({ inbound, outbound }, switchAtFrame = true) {
+    if (this.cipher != null) {
+      this.emit('error', new Error('Set encryption twice!'))
+      if (switchAtFrame) return
+    }
+    const cipher = createCipher(outbound.key, { iv: outbound.iv })
+    const decipher = createDecipher(inbound.key, { iv: inbound.iv })
+    this.cipher = cipher
     this.cipher.on('error', (err) => this.emit('error', err))
     this.framer.unpipe(this.socket)
     this.framer.pipe(this.cipher).pipe(this.socket)
-    this.decipher = createDecipher(sharedSecret)
+    this.decipher = decipher
     this.decipher.on('error', (err) => this.emit('error', err))
     this.socket.unpipe(this.splitter)
     this.socket.pipe(this.decipher).pipe(this.splitter)
+    if (switchAtFrame && this.splitter.deliveringFrame) this.splitter.decryptAfterFrame = this.decipher
   }
 
   setCompressionThreshold (threshold) {
@@ -426,6 +445,14 @@ class Client extends EventEmitter {
       debug('writing packet ' + this.state + '.' + name)
       debug(params)
     }
+    if (this.writeLoginFrame && this.socket) {
+      try {
+        this.writeRaw(this.serializer.createPacketBuffer({ name, params }))
+      } catch (error) {
+        this.emit('error', error)
+      }
+      return
+    }
     this.serializer.write({ name, params })
   }
 
@@ -436,6 +463,14 @@ class Client extends EventEmitter {
   }
 
   writeRaw (buffer) {
+    if (this.writeLoginFrame && this.socket && !this.compressor) {
+      // Queue the entire login frame in the transport selected at write time.
+      // A slow socket can then drain an old acknowledgment after the switch
+      // without passing its bytes through the newly installed cipher.
+      const transport = this.cipher || this.socket
+      transport.write(framing.frame(buffer))
+      return
+    }
     const stream = this.compressor === null ? this.framer : this.compressor
     if (!stream.writable) { return }
     stream.write(buffer)

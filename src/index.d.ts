@@ -16,6 +16,9 @@ declare module 'minecraft-protocol' {
 		constructor(isServer: boolean, version: string, customPackets?: any)
 		state: States
 		isServer: boolean
+		connectionProperties?: Record<string, string>
+		modList?: Record<string, Record<string, string>>
+		isTransfer?: boolean
 		socket: Socket
 		uuid: string
 		username: string
@@ -122,7 +125,16 @@ declare module 'minecraft-protocol' {
 		id: string
 	}
 
+	export interface CommandRegistries {
+		arguments: Record<string, number>
+		suggestions: Record<string, number>
+	}
+
 	export interface ClientOptions {
+		commandRegistries?: CommandRegistries
+		modList?: Record<string, Record<string, string>>
+		connectionProperties?: Record<string, string> | Array<{ key: string, value: string }>
+		transfer?: boolean
 		username: string
 		port?: number
 		auth?: 'mojang' | 'microsoft' | 'offline' | ((client: Client, options: ClientOptions) => void)
@@ -190,6 +202,11 @@ declare module 'minecraft-protocol' {
 	}
 
 	export interface ServerOptions {
+		commandRegistries?: CommandRegistries
+		compressionThreshold?: number
+		allowedConnectionIds?: string[]
+		acceptTransfers?: boolean
+		contact?: string
 		port?: number
 		host?: string
 		kickTimeout?: number
@@ -218,6 +235,7 @@ declare module 'minecraft-protocol' {
 	}
 
 	export interface SerializerOptions {
+		commandRegistries?: CommandRegistries
 		customPackets: any
 		isServer?: boolean
 		state?: States
@@ -247,6 +265,7 @@ declare module 'minecraft-protocol' {
 	}
 
 	export interface PingOptions {
+		connectionProperties?: Record<string, string> | Array<{ key: string, value: string }>
 		host?: string
 		majorVersion?: string
 		port?: number
@@ -266,6 +285,7 @@ declare module 'minecraft-protocol' {
 	}
 
 	export interface NewPingResult {
+		contact?: string
 		description: {
 			text?: string
 			extra?: any[]

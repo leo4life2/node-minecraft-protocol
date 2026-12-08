@@ -11,13 +11,19 @@ module.exports.createFramer = function () {
   return new Framer()
 }
 
+function frame (chunk) {
+  const varIntSize = sizeOfVarInt(chunk.length)
+  const buffer = Buffer.alloc(varIntSize + chunk.length)
+  writeVarInt(chunk.length, buffer, 0)
+  chunk.copy(buffer, varIntSize)
+  return buffer
+}
+
+module.exports.frame = frame
+
 class Framer extends Transform {
   _transform (chunk, enc, cb) {
-    const varIntSize = sizeOfVarInt(chunk.length)
-    const buffer = Buffer.alloc(varIntSize + chunk.length)
-    writeVarInt(chunk.length, buffer, 0)
-    chunk.copy(buffer, varIntSize)
-    this.push(buffer)
+    this.push(frame(chunk))
     return cb()
   }
 }
@@ -58,9 +64,26 @@ class Splitter extends Transform {
     if (!stop) {
       while (this.buffer.length >= offset + size + value) {
         try {
-          this.push(this.buffer.slice(offset + size, offset + size + value))
-          offset += size + value;
-          ({ value, size } = readVarInt(this.buffer, offset))
+          this.deliveringFrame = true
+          try {
+            this.push(this.buffer.slice(offset + size, offset + size + value))
+          } finally {
+            this.deliveringFrame = false
+          }
+          offset += size + value
+          if (this.decryptAfterFrame) {
+            // The socket may deliver the clear acknowledgment and the first
+            // encrypted frame together. Only the suffix belongs to the cipher.
+            const suffix = this.buffer.subarray(offset)
+            const decipher = this.decryptAfterFrame
+            this.decryptAfterFrame = null
+            this.buffer = Buffer.alloc(0)
+            if (suffix.length) decipher.write(suffix)
+            return cb()
+          }
+          const next = readVarInt(this.buffer, offset)
+          value = next.value
+          size = next.size
         } catch (e) {
           if (e.partialReadError) {
             break

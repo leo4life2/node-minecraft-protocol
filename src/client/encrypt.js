@@ -8,6 +8,17 @@ const { concat } = require('../transforms/binaryStream')
 module.exports = function (client, options) {
   const yggdrasilServer = yggdrasil.server({ agent: options.agent, host: options.sessionServer || 'https://sessionserver.mojang.com' })
   client.once('encryption_begin', onEncryptionKeyRequest)
+  client.on('apply_options', () => {
+    if (require('minecraft-data')(client.version).supportFeature('acknowledgedLoginOptions') && client.awaitingEncryption !== 'options') {
+      client.end('Unexpected login options')
+    }
+  })
+  client.once('key', packet => {
+    if (require('minecraft-data')(client.version).supportFeature('acknowledgedLoginOptions')) {
+      require('../transforms/sessionExchange').answerOffer(client, options, packet)
+        .catch(() => client.end('Session key exchange failed'))
+    }
+  })
 
   function onEncryptionKeyRequest (packet) {
     crypto.randomBytes(16, gotSharedSecret)

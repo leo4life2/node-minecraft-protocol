@@ -37,7 +37,15 @@ module.exports = function (client, options) {
     client.username = packet.username
 
     if (mcData.supportFeature('hasConfigurationState')) {
+      const usesOptions = mcData.supportFeature('acknowledgedLoginOptions')
+      if (usesOptions && client.awaitingEncryption) return client.end('Login success before encryption confirmation')
+      if (usesOptions && (packet.options !== 0 && (packet.options !== 2 || client.pendingCompression === undefined))) {
+        throw new Error('Unexpected options on login success')
+      }
       client.write('login_acknowledged', {})
+      if (usesOptions && client.awaitingEncryption) return client.end('Login success before encryption confirmation')
+      if (usesOptions && (packet.options & 2)) client.compressionThreshold = client.pendingCompression
+      if (usesOptions) delete client.pendingCompression
       enterConfigState(onReady)
       // Server can tell client to re-enter config state
       client.on('start_configuration', () => enterConfigState())
@@ -60,6 +68,23 @@ module.exports = function (client, options) {
       // `clientSettings` option. A client that also sends Client Information in
       // the play state (e.g. mineflayer on its 'login' event) still takes
       // precedence there, exactly as the vanilla client re-sends settings. (#3623)
+      if (mcData.supportFeature('acknowledgedLoginOptions')) {
+        // Some registries are static. Keep the supplied report ids until the
+        // server sends its own registry order for this configuration.
+        function updateCommands ({ id, entries }) {
+          let field
+          if (id === 'minecraft:command_argument_type') field = 'arguments'
+          else if (id === 'minecraft:command_suggestion_type') field = 'suggestions'
+          if (field) client.commandRegistries[field] = Object.fromEntries(entries.map((e, i) => [e.key, i]))
+        }
+        client.on('registry_data', updateCommands)
+        client.once('finish_configuration', () => client.removeListener('registry_data', updateCommands))
+        const mods = Object.entries(options.modList || {}).map(([id, values]) => ({
+          id,
+          properties: Object.entries(values).map(([id, value]) => ({ id, value }))
+        }))
+        client.write('custom_payload', { channel: 'minecraft:mod_list', data: mods })
+      }
       const clientSettings = options.clientSettings || {}
       client.write('settings', {
         locale: clientSettings.locale ?? 'en_us',

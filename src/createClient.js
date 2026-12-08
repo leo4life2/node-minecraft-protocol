@@ -3,6 +3,7 @@
 const DefaultClientImpl = require('./client')
 const assert = require('assert')
 
+const { intentionVersion } = require('./datatypes/connectionAddress')
 const encrypt = require('./client/encrypt')
 const keepalive = require('./client/keepalive')
 const compress = require('./client/compress')
@@ -25,7 +26,7 @@ function createClient (options) {
   if (options.realms && options.auth !== 'microsoft') throw new Error('Currently Realms can only be joined with auth: "microsoft"')
 
   // TODO: avoid setting default version if autoVersion is enabled
-  const optVersion = options.version || require('./version').defaultVersion
+  const optVersion = intentionVersion(options)
   const mcData = require('minecraft-data')(optVersion)
   if (!mcData) throw new Error(`unsupported protocol version: ${optVersion}`)
   const version = mcData.version
@@ -34,7 +35,7 @@ function createClient (options) {
   const hideErrors = options.hideErrors || false
   const Client = options.Client || DefaultClientImpl
 
-  const client = new Client(false, version.minecraftVersion, options.customPackets, hideErrors)
+  const client = new Client(false, version.minecraftVersion, options.customPackets, hideErrors, options.commandRegistries)
 
   tcpDns(client, options)
   if (options.auth instanceof Function) {
