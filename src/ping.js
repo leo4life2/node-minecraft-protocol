@@ -7,8 +7,8 @@ const tcpDns = require('./client/tcp_dns')
 
 module.exports = cbPing
 
-function cbPing (options, cb) {
-  const pingPromise = ping(options)
+function cbPing (options, cb, typedAddress) {
+  const pingPromise = ping(options, typedAddress)
   if (cb) {
     pingPromise.then((d) => {
       cb(null, d)
@@ -19,7 +19,7 @@ function cbPing (options, cb) {
   return pingPromise
 };
 
-function ping (options) {
+function ping (options, typedAddress) {
   options.host = options.host || 'localhost'
   options.port = options.port || 25565
   const optVersion = intentionVersion(options)
@@ -88,7 +88,7 @@ function ping (options) {
     client.on('connect', function () {
       client.write('set_protocol', {
         protocolVersion: options.protocolVersion,
-        serverHost: mcData.supportFeature('acknowledgedLoginOptions') ? intentionHost(options.host, options) : options.host,
+        serverHost: mcData.supportFeature('acknowledgedLoginOptions') ? intentionHost(options.host, options, typedAddress) : options.host,
         serverPort: options.port,
         nextState: 1
       })
@@ -101,6 +101,7 @@ function ping (options) {
       reject(new Error('ETIMEDOUT'))
     }, options.closeTimeout)
     tcpDns(client, options)
+    typedAddress ??= `${options.host}:${options.port}`
     options.connect(client)
   })
 };

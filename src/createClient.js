@@ -38,6 +38,8 @@ function createClient (options) {
   const client = new Client(false, version.minecraftVersion, options.customPackets, hideErrors, options.commandRegistries)
 
   tcpDns(client, options)
+  Object.defineProperty(client, 'typedAddress', { value: `${options.host}:${options.port}`, configurable: true })
+  client.once('end', () => { delete client.typedAddress })
   if (options.auth instanceof Function) {
     options.auth(client, options)
     onReady()

@@ -33,10 +33,11 @@ function prepareAddress (options) {
   options.connectionProperties = props
 }
 
-function intentionHost (host, options) {
+function intentionHost (host, options, typedAddress = options.originalAddress) {
   const address = parseAddress(host)
   const query = new URLSearchParams({ ...address.properties, ...options.connectionProperties })
-  if (options.originalAddress) query.set('_o', options.originalAddress)
+  query.delete('_o')
+  if (typedAddress && typedAddress !== `${options.host}:${options.port}`) query.set('_o', typedAddress)
   const suffix = query.toString()
   return suffix ? address.host + '?' + suffix : address.host
 }

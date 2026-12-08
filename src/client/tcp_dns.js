@@ -1,6 +1,6 @@
 const net = require('net')
 const dns = require('dns')
-const { intentionVersion, prepareAddress, originalAddress } = require('../datatypes/connectionAddress')
+const { intentionVersion, prepareAddress } = require('../datatypes/connectionAddress')
 
 module.exports = function (client, options) {
   // Default options
@@ -33,9 +33,6 @@ module.exports = function (client, options) {
 
           // SRV Lookup resolved conrrectly
           if (addresses && addresses.length > 0) {
-            if (usesProperties && (options.host !== addresses[0].name || options.port !== addresses[0].port)) {
-              options.originalAddress = originalAddress(options.host, options.port)
-            }
             options.host = addresses[0].name
             options.port = addresses[0].port
             client.setSocket(net.connect(addresses[0].port, addresses[0].name))

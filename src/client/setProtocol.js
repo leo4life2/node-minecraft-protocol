@@ -20,7 +20,7 @@ module.exports = function (client, options) {
       if (options.fakeHost) taggedHost = options.fakeHost
 
       const usesProperties = mcData.supportFeature('acknowledgedLoginOptions')
-      if (usesProperties) taggedHost = intentionHost(taggedHost, options)
+      if (usesProperties) taggedHost = intentionHost(taggedHost, options, client.typedAddress)
       client.write('set_protocol', {
         protocolVersion: options.protocolVersion,
         serverHost: taggedHost,

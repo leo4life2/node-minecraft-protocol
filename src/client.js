@@ -312,9 +312,17 @@ class Client extends EventEmitter {
       this.serializer.removeAllListeners()
       this.deserializer.removeAllListeners()
     }
-    if (newProperty === states.CONFIGURATION && !this.commandRegistries &&
+    if (newProperty === states.CONFIGURATION && oldProperty !== states.CONFIGURATION &&
         require('minecraft-data')(this.version).supportFeature('acknowledgedLoginOptions')) {
-      this.commandRegistries = {}
+      if (!this.initialCommandRegistries) {
+        const overrides = this.commandRegistries
+        this.initialCommandRegistries = overrides || {}
+        this.once('end', () => {
+          this.commandRegistries = overrides
+          delete this.initialCommandRegistries
+        })
+      }
+      this.commandRegistries = { ...this.initialCommandRegistries }
     }
     this.setSerializer(this.protocolState)
 

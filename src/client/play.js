@@ -71,14 +71,22 @@ module.exports = function (client, options) {
       if (mcData.supportFeature('acknowledgedLoginOptions')) {
         // Some registries are static. Keep the supplied report ids until the
         // server sends its own registry order for this configuration.
+        const registries = client.commandRegistries
         function updateCommands ({ id, entries }) {
+          if (client.state !== states.CONFIGURATION || client.commandRegistries !== registries) return
           let field
           if (id === 'minecraft:command_argument_type') field = 'arguments'
           else if (id === 'minecraft:command_suggestion_type') field = 'suggestions'
-          if (field) client.commandRegistries[field] = Object.fromEntries(entries.map((e, i) => [e.key, i]))
+          if (field) registries[field] = Object.fromEntries(entries.map((e, i) => [e.key, i]))
+        }
+        function stopRegistryUpdates () {
+          client.removeListener('registry_data', updateCommands)
+          client.removeListener('finish_configuration', stopRegistryUpdates)
+          client.removeListener('end', stopRegistryUpdates)
         }
         client.on('registry_data', updateCommands)
-        client.once('finish_configuration', () => client.removeListener('registry_data', updateCommands))
+        client.once('finish_configuration', stopRegistryUpdates)
+        client.once('end', stopRegistryUpdates)
         const mods = Object.entries(options.modList || {}).map(([id, values]) => ({
           id,
           properties: Object.entries(values).map(([id, value]) => ({ id, value }))
